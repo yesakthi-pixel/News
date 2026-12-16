@@ -2,52 +2,87 @@ import streamlit as st
 import pandas as pd
 import numpy as np
 import requests
-import yfinance as yf
 import feedparser
 import re
-import time
-from datetime import datetime, timedelta, date
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from io import StringIO
 from urllib.parse import quote
 
 IST = ZoneInfo("Asia/Kolkata")
 NSE_HOME = "https://www.nseindia.com"
 NSE_MASTER = "https://archives.nseindia.com/content/equities/EQUITY_L.csv"
-NSE_ANNOUNCEMENTS = "https://www.nseindia.com/api/corporate-announcements"
+NSE_API = "https://www.nseindia.com/api"
 
-st.set_page_config(page_title="NSE V3.0 News Intelligence", page_icon="📰", layout="wide")
-st.title("📰 NSE V3.0 — All Stock News Intelligence")
-st.caption("News only | All NSE equity symbols | Tamil + English summaries | Today + previous day")
+st.set_page_config(page_title="NSE V3.1 Market News Intelligence", page_icon="📰", layout="wide")
+st.title("📰 NSE V3.1 — All Stock Market News Intelligence")
+st.caption("NSE Equity | Corporate announcements | Bulk & block deals | Corporate actions | Market-moving news")
+
 st.warning(
-    "Data note: NSE public endpoints and free news feeds can be delayed, rate-limited, or unavailable. "
-    "This app is not an official real-time alert service. Always open the original filing before acting."
+    "Coverage note: This tool combines available public exchange feeds and free RSS headlines. "
+    "No free source can guarantee that every relevant news item is captured instantly. "
+    "A source outage, missing filing, delayed publication, or rate limit can cause gaps. "
+    "Always verify important items against the original exchange/company filing."
 )
 
+# Broad category dictionary: designed to capture market-sensitive events.
+CATEGORY_RULES = {
+    "Bulk / Block Deals": ["bulk deal", "block deal", "large deal", "short selling"],
+    "Order / Contract Wins": ["bagging", "receiving of orders", "order win", "new order", "work order",
+                              "purchase order", "letter of award", "contract", "orders worth"],
+    "Customer / MNC / Partnership": ["customer", "client", "mnc", "agreement", "partnership", "mou",
+                                    "joint venture", "collaboration", "strategic alliance"],
+    "Bonus / Dividend / Split": ["bonus", "dividend", "stock split", "split of shares", "face value",
+                                 "sub-division", "sub division"],
+    "Buyback / Rights / Fund Raise": ["buyback", "buy-back", "rights issue", "qip", "preferential issue",
+                                     "fund raising", "fund raise", "debenture", "warrants"],
+    "Promoter / Insider / Stake": ["promoter", "insider", "pledge", "shareholding", "stake sale",
+                                  "stake acquisition", "open offer", "takeover"],
+    "Results / Financial Performance": ["financial results", "quarterly results", "net profit", "revenue",
+                                       "ebitda", "profit after tax", "loss for the period"],
+    "Expansion / CAPEX / Production": ["capex", "capital expenditure", "expansion", "capacity",
+                                      "commissioned", "commercial production", "new plant", "manufacturing facility"],
+    "Merger / Acquisition": ["merger", "amalgamation", "acquisition", "acquires", "demerger"],
+    "Credit Rating": ["credit rating", "rating upgrade", "rating downgrade", "outlook revised"],
+    "Regulatory / Legal / Tax": ["sebi", "rbi", "income tax", "gst", "show cause", "penalty", "fine",
+                                "regulatory", "court", "tribunal", "investigation", "fraud", "default",
+                                "insolvency", "nclt", "cbi", "ed raid"],
+    "Management / Governance": ["resignation", "appointed", "appointment", "managing director",
+                               "chief executive", "auditor", "independent director", "board meeting"],
+    "Government / Policy / Trade": ["government", "policy", "budget", "customs duty", "import duty",
+                                   "export duty", "tariff", "trade agreement", "p li", "subsidy"],
+    "Commodity / Macro / Global": ["crude oil", "brent", "natural gas", "gold price", "silver price",
+                                  "us fed", "federal reserve", "dollar", "rupee", "inflation", "interest rate",
+                                  "geopolitical", "war", "sanction"],
+}
 POSITIVE = [
-    "order win", "received order", "new order", "work order", "contract", "purchase order",
-    "agreement", "partnership", "approval", "commissioned", "capacity expansion", "expansion",
-    "acquisition", "acquires", "profit rises", "profit increased", "revenue rises", "record revenue",
-    "dividend", "buyback", "promoter buying", "fund infusion", "investment", "joint venture",
-    "production starts", "commercial production", "license", "licence", "award"
+    "order win", "bagging", "received order", "new order", "contract", "agreement", "partnership",
+    "approval", "commissioned", "capacity expansion", "expansion", "acquisition", "profit rises",
+    "profit increased", "revenue rises", "record revenue", "dividend", "bonus", "buyback",
+    "promoter buying", "fund infusion", "investment", "upgrade", "rating upgrade", "debt reduced",
+    "production starts", "commercial production", "award", "stake acquired"
 ]
 NEGATIVE = [
-    "default", "fraud", " sebi penalty", "penalty", "fine", "notice", "insolvency",
-    "bankruptcy", "resignation", "resigns", "loss widens", "profit falls", "revenue falls",
-    "decline", "downgrade", "fire", "accident", "shutdown", "suspension", "winding up",
-    "investigation", "raid", "litigation", "court rejects", "order cancelled", "cancellation"
+    "default", "fraud", "penalty", "fine", "show cause", "insolvency", "bankruptcy", "resignation",
+    "loss widens", "profit falls", "revenue falls", "decline", "downgrade", "shutdown", "suspension",
+    "investigation", "raid", "litigation", "order cancelled", "cancellation", "pledge invoked",
+    "rating downgrade", "debt increased", "plant fire", "accident", "regulatory action"
 ]
-CATEGORY_RULES = {
-    "New Order / Contract": ["order", "contract", "work order", "purchase order", "letter of award"],
-    "Customer / Partnership": ["customer", "client", "agreement", "partnership", "mou", "joint venture"],
-    "Government / Regulatory": ["government", "ministry", " sebi", "rbi", "regulatory", "approval", "license", "licence"],
-    "Expansion / Capex": ["capex", "capital expenditure", "expansion", "capacity", "plant", "commissioned"],
-    "Results / Financials": ["results", "revenue", "profit", "loss", "ebitda", "quarter"],
-    "Fund Raising": ["fund raise", "fundraising", "preferential", "qip", "rights issue", "debenture", "borrowing"],
-    "M&A / Corporate Action": ["merger", "acquisition", "acquires", "buyback", "dividend", "demerger", "split"],
-    "Promoter / Insider": ["promoter", "insider", "pledge", "shareholding", "bulk deal", "block deal"],
-    "Management": ["resignation", "appointed", "appointment", "managing director", "chief executive", "director"],
-    "Legal / Risk": ["court", "litigation", "fraud", "penalty", "notice", "investigation", "default", "insolvency"],
+HIGH_IMPACT = [
+    "large order", "mega order", "multi year", "multi-year", "100 crore", "500 crore", "1000 crore",
+    "bonus", "dividend", "buyback", "merger", "acquisition", "insolvency", "fraud", "default",
+    "sebi", "rbi", "government", "court", "credit rating downgrade", "pledge invoked", "block deal"
+]
+SECTOR_MAP = {
+    "Banking / Finance": ["bank", "nbfc", "rbi", "npa", "loan", "insurance", "credit"],
+    "IT": ["software", "it services", "technology", "ai", "cloud", "cyber"],
+    "Auto": ["automobile", "vehicle", "ev", "electric vehicle", "auto", "tyre"],
+    "Energy": ["crude", "oil", "gas", "power", "solar", "wind", "renewable", "coal"],
+    "Metals": ["steel", "aluminium", "aluminum", "copper", "iron ore", "metal"],
+    "Pharma / Healthcare": ["pharma", "drug", "usfda", "fda", "hospital", "healthcare"],
+    "FMCG / Consumer": ["fmcg", "consumer", "retail", "food", "beverage"],
+    "Telecom": ["telecom", "5g", "spectrum", "fiber", "fibre"],
+    "Infrastructure": ["road", "highway", "railway", "metro", "port", "airport", "construction"],
 }
 
 def nse_session():
@@ -58,230 +93,319 @@ def nse_session():
         "Referer": NSE_HOME + "/",
         "Accept-Language": "en-US,en;q=0.9"
     })
-    s.get(NSE_HOME, timeout=15)
+    s.get(NSE_HOME, timeout=20)
     return s
 
 @st.cache_data(ttl=86400, show_spinner=False)
 def load_symbols():
-    r = requests.get(NSE_MASTER, headers={"User-Agent": "Mozilla/5.0"}, timeout=25)
+    r = requests.get(NSE_MASTER, headers={"User-Agent": "Mozilla/5.0"}, timeout=30)
     r.raise_for_status()
-    from io import StringIO
     df = pd.read_csv(StringIO(r.text))
     df.columns = [str(c).strip().upper() for c in df.columns]
-    df = df[df["SERIES"].astype(str).str.strip().eq("EQ")]
-    df["SYMBOL"] = df["SYMBOL"].astype(str).str.strip()
-    return df[["SYMBOL", "NAME OF COMPANY"]].drop_duplicates("SYMBOL").sort_values("SYMBOL")
+    if "SERIES" in df.columns:
+        df = df[df["SERIES"].astype(str).str.strip().eq("EQ")]
+    name_col = "NAME OF COMPANY" if "NAME OF COMPANY" in df.columns else None
+    df["SYMBOL"] = df["SYMBOL"].astype(str).str.strip().str.upper()
+    if name_col:
+        return df[["SYMBOL", name_col]].drop_duplicates("SYMBOL").rename(columns={name_col:"Company"})
+    return df[["SYMBOL"]].drop_duplicates("SYMBOL")
 
 def parse_dt(value):
     if value is None or pd.isna(value):
         return pd.NaT
     try:
         dt = pd.to_datetime(value, dayfirst=True, errors="coerce")
-        if pd.isna(dt):
-            return pd.NaT
-        if dt.tzinfo is None:
-            return dt.tz_localize(IST)
+        if pd.isna(dt): return pd.NaT
+        if dt.tzinfo is None: return dt.tz_localize(IST)
         return dt.tz_convert(IST)
     except Exception:
         return pd.NaT
 
-def get_nse_announcements(start_date, end_date):
+def records_from_payload(payload):
+    if isinstance(payload, list): return payload
+    if isinstance(payload, dict):
+        for key in ("data", "announcements", "records", "result"):
+            if isinstance(payload.get(key), list): return payload[key]
+    return []
+
+def fetch_nse_json(path, params):
     s = nse_session()
-    params = {
+    r = s.get(f"{NSE_API}/{path}", params=params, timeout=35)
+    r.raise_for_status()
+    return r.json()
+
+def fetch_announcements(start_date, end_date):
+    payload = fetch_nse_json("corporate-announcements", {
         "index": "equities",
         "from_date": start_date.strftime("%d-%m-%Y"),
         "to_date": end_date.strftime("%d-%m-%Y")
-    }
-    # NSE has changed query parameter conventions before; attempt common public endpoint form.
-    response = s.get(NSE_ANNOUNCEMENTS, params=params, timeout=30)
-    response.raise_for_status()
-    payload = response.json()
-    if isinstance(payload, dict):
-        payload = payload.get("data", payload.get("announcements", []))
-    if not isinstance(payload, list):
-        raise ValueError("Unexpected NSE announcements response format.")
+    })
     rows = []
-    for item in payload:
-        symbol = str(item.get("symbol") or item.get("Symbol") or "").strip().upper()
-        company = item.get("sm_name") or item.get("companyName") or item.get("company") or ""
-        desc = item.get("desc") or item.get("subject") or item.get("announcement") or item.get("details") or ""
-        raw_dt = item.get("an_dt") or item.get("broadcastDateTime") or item.get("date") or item.get("disseminationDate")
-        attachment = item.get("attchmntFile") or item.get("attachment") or item.get("url") or ""
+    for x in records_from_payload(payload):
+        symbol = str(x.get("symbol") or x.get("Symbol") or "").strip().upper()
+        company = x.get("sm_name") or x.get("companyName") or x.get("company") or ""
+        subject = x.get("desc") or x.get("subject") or x.get("announcement") or ""
+        summary = x.get("attchmntText") or x.get("details") or x.get("summary") or ""
+        raw_dt = x.get("an_dt") or x.get("broadcastDateTime") or x.get("date") or x.get("disseminationDate")
+        url = x.get("attchmntFile") or x.get("attachment") or x.get("url") or ""
         rows.append({
-            "Symbol": symbol, "Company": company, "Announcement": str(desc).strip(),
-            "Announcement Date": parse_dt(raw_dt), "Source": "NSE Corporate Announcement",
-            "Source URL": attachment if str(attachment).startswith("http") else ""
+            "Date & Time": parse_dt(raw_dt), "Symbol": symbol, "Company": company,
+            "News": str(subject).strip(), "Short Description": str(summary).strip(),
+            "Source": "NSE Corporate Filing",
+            "Source Link": url if str(url).startswith("http") else ""
         })
     return pd.DataFrame(rows)
 
-def google_news_for_symbol(symbol, company, start_date):
-    # Per-stock RSS lookup is optional and only used for a selected stock to avoid hammering free endpoints.
-    query = quote(f'"{symbol}" "{company}" stock India')
-    url = f"https://news.google.com/rss/search?q={query}&hl=en-IN&gl=IN&ceid=IN:en"
-    feed = feedparser.parse(url)
+def fetch_corporate_actions(start_date, end_date):
+    payload = fetch_nse_json("corporates-corporateActions", {
+        "index": "equities",
+        "from_date": start_date.strftime("%d-%m-%Y"),
+        "to_date": end_date.strftime("%d-%m-%Y")
+    })
     rows = []
-    for entry in feed.entries:
-        dt = parse_dt(entry.get("published"))
-        if pd.notna(dt) and dt.date() < start_date:
-            continue
+    for x in records_from_payload(payload):
         rows.append({
-            "Symbol": symbol, "Company": company,
-            "Announcement": entry.get("title", ""),
-            "Announcement Date": dt, "Source": "Google News RSS",
-            "Source URL": entry.get("link", "")
+            "Date & Time": parse_dt(x.get("exDate") or x.get("exdate") or x.get("date")),
+            "Symbol": str(x.get("symbol") or "").upper(),
+            "Company": x.get("companyName") or x.get("company") or "",
+            "News": str(x.get("subject") or x.get("purpose") or x.get("series") or "Corporate Action"),
+            "Short Description": str(x.get("purpose") or x.get("details") or ""),
+            "Source": "NSE Corporate Action",
+            "Source Link": ""
         })
-    return rows
+    return pd.DataFrame(rows)
 
-def sentiment(text):
-    t = str(text).lower()
-    p = sum(1 for w in POSITIVE if w in t)
-    n = sum(1 for w in NEGATIVE if w in t)
-    if p > n: return "Positive", "High" if p >= 2 else "Medium"
-    if n > p: return "Negative", "High" if n >= 2 else "Medium"
-    return "Neutral", "Low"
-
-def category(text):
-    t = str(text).lower()
-    for cat, words in CATEGORY_RULES.items():
-        if any(w in t for w in words):
-            return cat
-    return "General Corporate Update"
-
-def tamil_summary(text, sentiment_label, cat):
-    # Transparent bilingual template; no external LLM is called in this free build.
-    label = {"Positive": "நேர்மறை", "Negative": "எதிர்மறை", "Neutral": "நடுநிலை"}.get(sentiment_label, "நடுநிலை")
-    return f"{cat} தொடர்பான அறிவிப்பு. ஆரம்ப keyword அடிப்படையிலான உணர்வு: {label}. முழு விவரத்திற்கும் அசல் அறிவிப்பைப் பார்க்கவும்."
-
-def enrich_news(df, start_date, end_date):
-    if df.empty:
-        return df
-    df = df.copy()
-    df["Announcement Date"] = pd.to_datetime(df["Announcement Date"], errors="coerce")
-    df = df.dropna(subset=["Announcement"])
-    df = df[df["Announcement"].astype(str).str.strip().ne("")]
-    df = df.drop_duplicates(subset=["Symbol", "Announcement", "Announcement Date"])
-    df = df[df["Announcement Date"].dt.date.between(start_date, end_date)]
-    df["Category"] = df["Announcement"].apply(category)
-    vals = df["Announcement"].apply(sentiment)
-    df["Sentiment"] = vals.apply(lambda x: x[0])
-    df["Impact"] = vals.apply(lambda x: x[1])
-    df["Tamil AI Summary"] = df.apply(lambda r: tamil_summary(r["Announcement"], r["Sentiment"], r["Category"]), axis=1)
-    df["Freshness"] = df["Announcement Date"].dt.date.apply(lambda d: "Today" if d == datetime.now(IST).date() else "Previous day / older")
-    return df.sort_values("Announcement Date", ascending=False)
-
-@st.cache_data(ttl=600, show_spinner=False)
-def price_reaction(symbol, news_date):
+def fetch_deals(start_date, end_date, deal_type):
+    option = "bulk_deals" if deal_type == "Bulk" else "block_deals"
+    params = {
+        "optionType": option,
+        "from": start_date.strftime("%d-%m-%Y"),
+        "to": end_date.strftime("%d-%m-%Y"),
+        "csv": "true"
+    }
+    s = nse_session()
+    r = s.get(f"{NSE_API}/historicalOR/bulk-block-short-deals", params=params, timeout=35)
+    r.raise_for_status()
+    text = r.text.strip()
     try:
-        ticker = yf.Ticker(symbol + ".NS")
-        hist = ticker.history(start=(news_date - timedelta(days=5)).isoformat(),
-                              end=(news_date + timedelta(days=5)).isoformat(),
-                              interval="1d", auto_adjust=False)
-        if hist.empty:
-            return None, None
-        hist.index = pd.to_datetime(hist.index).date
-        dates = sorted(hist.index)
-        before = [d for d in dates if d < news_date]
-        after = [d for d in dates if d >= news_date]
-        if not before or not after:
-            return None, None
-        p0 = float(hist.loc[before[-1], "Close"])
-        p1 = float(hist.loc[after[0], "Close"])
-        pct = ((p1 / p0) - 1) * 100 if p0 else None
-        vol = hist.loc[after[0], "Volume"]
-        prev_vol = hist.loc[before[-1], "Volume"]
-        rel = float(vol / prev_vol) if prev_vol and pd.notna(prev_vol) else None
-        return round(pct, 2), round(rel, 2) if rel is not None else None
+        df = pd.read_csv(StringIO(text))
     except Exception:
-        return None, None
+        df = pd.DataFrame()
+    if df.empty: return df
+    df.columns = [str(c).strip() for c in df.columns]
+    df["Source"] = f"NSE {deal_type} Deal"
+    return df
 
-st.sidebar.header("News Filters")
+def fetch_market_rss(start_date):
+    # Broad market-moving RSS headlines, not a substitute for exchange filings.
+    queries = [
+        "India stock market RBI policy SEBI government regulation",
+        "India stock market trade tariff import export duty",
+        "India crude oil rupee inflation interest rate market impact",
+        "India sector stocks government order policy news"
+    ]
+    rows = []
+    for q in queries:
+        url = f"https://news.google.com/rss/search?q={quote(q)}&hl=en-IN&gl=IN&ceid=IN:en"
+        feed = feedparser.parse(url)
+        for entry in feed.entries:
+            dt = parse_dt(entry.get("published"))
+            if pd.notna(dt) and dt.date() < start_date: continue
+            rows.append({
+                "Date & Time": dt, "Symbol": "MARKET", "Company": "India / Global Market",
+                "News": entry.get("title", ""), "Short Description": entry.get("summary", ""),
+                "Source": "Google News RSS", "Source Link": entry.get("link", "")
+            })
+    return pd.DataFrame(rows)
+
+def classify(text):
+    t = str(text).lower()
+    cats = [cat for cat, words in CATEGORY_RULES.items() if any(w in t for w in words)]
+    return cats[0] if cats else "General Corporate News"
+
+def score_news(text):
+    t = str(text).lower()
+    p = sum(w in t for w in POSITIVE)
+    n = sum(w in t for w in NEGATIVE)
+    if p > n: sentiment = "Positive"
+    elif n > p: sentiment = "Negative"
+    else: sentiment = "Neutral"
+    if any(w in t for w in HIGH_IMPACT): impact = "High"
+    elif p + n >= 1: impact = "Medium"
+    else: impact = "Low"
+    return sentiment, impact, p, n
+
+def sector_impact(text):
+    t = str(text).lower()
+    found = [sector for sector, words in SECTOR_MAP.items() if any(w in t for w in words)]
+    return ", ".join(found) if found else "Market / Company specific — verify"
+
+def short_description(news, supplied):
+    supplied = re.sub(r"<[^>]+>", " ", str(supplied or ""))
+    supplied = re.sub(r"\s+", " ", supplied).strip()
+    if supplied and supplied.lower() not in ("nan", "none"):
+        return supplied[:300] + ("…" if len(supplied) > 300 else "")
+    title = re.sub(r"\s+", " ", str(news)).strip()
+    return title[:220] + ("…" if len(title) > 220 else "")
+
+def enrich(df, start_date, end_date):
+    if df.empty: return df
+    d = df.copy()
+    for col in ["Date & Time", "Symbol", "Company", "News", "Short Description", "Source", "Source Link"]:
+        if col not in d.columns: d[col] = ""
+    d["Date & Time"] = pd.to_datetime(d["Date & Time"], errors="coerce")
+    d["News"] = d["News"].fillna("").astype(str).str.strip()
+    d = d[d["News"].ne("")]
+    d = d.drop_duplicates(subset=["Symbol", "News", "Date & Time"])
+    d = d[d["Date & Time"].dt.date.between(start_date, end_date)]
+    d["Category"] = d["News"].apply(classify)
+    scored = d["News"].apply(score_news)
+    d["Sentiment"] = scored.apply(lambda x: x[0])
+    d["Impact"] = scored.apply(lambda x: x[1])
+    d["AI Priority"] = scored.apply(lambda x: (3 if x[1] == "High" else 2 if x[1] == "Medium" else 1) + (1 if x[0] != "Neutral" else 0))
+    d["Short Description"] = d.apply(lambda r: short_description(r["News"], r["Short Description"]), axis=1)
+    d["Potential Sector Impact"] = d["News"].apply(sector_impact)
+    d["Tamil Summary"] = d.apply(
+        lambda r: f"{r['Category']} தொடர்பான செய்தி. தாக்கம்: {r['Impact']}. உணர்வு: "
+                  f"{'நேர்மறை' if r['Sentiment']=='Positive' else 'எதிர்மறை' if r['Sentiment']=='Negative' else 'நடுநிலை'}. "
+                  f"அசல் அறிவிப்பை சரிபார்க்கவும்.", axis=1)
+    return d.sort_values(["AI Priority", "Date & Time"], ascending=[False, False])
+
+st.sidebar.header("News Controls")
 today = datetime.now(IST).date()
-period = st.sidebar.radio("News period", ["Today + Previous Day", "Last 3 Days", "Last 7 Days"], index=0)
-days = {"Today + Previous Day": 1, "Last 3 Days": 2, "Last 7 Days": 6}[period]
+period = st.sidebar.selectbox("News lookback", ["Today", "Last 2 days", "Last 3 days", "Last 7 days"], index=1)
+days = {"Today": 0, "Last 2 days": 1, "Last 3 days": 2, "Last 7 days": 6}[period]
 start_date = today - timedelta(days=days)
-sentiment_filter = st.sidebar.multiselect("Sentiment", ["Positive", "Negative", "Neutral"],
+end_date = today
+include_market = st.sidebar.checkbox("Include market-wide macro news", value=True)
+include_actions = st.sidebar.checkbox("Include bonus / dividend / split / corporate actions", value=True)
+include_deals = st.sidebar.checkbox("Include bulk & block deals", value=True)
+sentiment_filter = st.sidebar.multiselect("Sentiment filter", ["Positive", "Negative", "Neutral"],
                                           default=["Positive", "Negative", "Neutral"])
-category_filter = st.sidebar.multiselect("Category", list(CATEGORY_RULES.keys()) + ["General Corporate Update"],
-                                          default=list(CATEGORY_RULES.keys()) + ["General Corporate Update"])
-st.sidebar.caption("Universe: All NSE EQ stocks. News is sourced from announcements; not every stock will have news every day.")
 
-tab_all, tab_one, tab_info = st.tabs(["📰 All Stock Announcements", "🔍 Single Stock News", "ℹ️ Data & Method"])
+tabs = st.tabs(["⭐ Top Positive", "🔻 Top Negative", "📰 All News", "💰 Deals", "🎁 Corporate Actions", "ℹ️ Coverage"])
 
-with tab_all:
-    st.subheader("All NSE Equity Corporate Announcements")
-    if st.button("Fetch All NSE News", type="primary"):
-        with st.spinner("Connecting to NSE public corporate-announcement feed…"):
-            try:
-                raw = get_nse_announcements(start_date, today)
-                news = enrich_news(raw, start_date, today)
-                st.session_state["all_news"] = news
-                st.session_state["news_fetch_error"] = None
-            except Exception as e:
-                st.session_state["news_fetch_error"] = str(e)
-    if st.session_state.get("news_fetch_error"):
-        st.error("NSE feed fetch failed: " + st.session_state["news_fetch_error"])
-        st.info("NSE may block automated requests or change its public endpoint. Open the official announcements page and retry later.")
-    if "all_news" in st.session_state:
-        news = st.session_state["all_news"]
-        if not news.empty:
-            view = news[news["Sentiment"].isin(sentiment_filter) & news["Category"].isin(category_filter)]
-            a, b, c, d = st.columns(4)
-            a.metric("Announcements", len(news))
-            b.metric("Positive", int((news["Sentiment"] == "Positive").sum()))
-            c.metric("Negative", int((news["Sentiment"] == "Negative").sum()))
-            d.metric("Stocks covered", news["Symbol"].nunique())
-            st.dataframe(view[["Announcement Date", "Symbol", "Company", "Category", "Sentiment", "Impact",
-                               "Freshness", "Announcement", "Tamil AI Summary", "Source", "Source URL"]],
-                         use_container_width=True, hide_index=True,
-                         column_config={"Source URL": st.column_config.LinkColumn("Original filing / link")})
-            st.download_button("Download filtered news CSV", view.to_csv(index=False).encode("utf-8-sig"),
-                               "nse_all_stock_news.csv", "text/csv")
+if "news_data" not in st.session_state:
+    st.session_state["news_data"] = pd.DataFrame()
+
+with tabs[0]:
+    st.subheader("Top Positive Market News")
+    st.caption("High-impact positive stories are ranked first. Keyword-based preliminary classification.")
+    if st.button("🔄 Fetch All News", type="primary", key="fetch_positive"):
+        parts, errors = [], []
+        with st.spinner("Fetching NSE corporate filings and selected public sources…"):
+            try: parts.append(fetch_announcements(start_date, end_date))
+            except Exception as e: errors.append(f"NSE announcements: {e}")
+            if include_actions:
+                try: parts.append(fetch_corporate_actions(start_date, end_date))
+                except Exception as e: errors.append(f"NSE corporate actions: {e}")
+            if include_market:
+                try: parts.append(fetch_market_rss(start_date))
+                except Exception as e: errors.append(f"Market RSS: {e}")
+            merged = pd.concat([x for x in parts if x is not None and not x.empty], ignore_index=True) if any(x is not None and not x.empty for x in parts) else pd.DataFrame()
+            if include_deals:
+                for kind in ["Bulk", "Block"]:
+                    try:
+                        deals = fetch_deals(start_date, end_date, kind)
+                        if not deals.empty:
+                            # Normalize deal records to the common news view, retain raw deal table separately.
+                            deal_news = pd.DataFrame({
+                                "Date & Time": deals.iloc[:, 0] if len(deals.columns) else "",
+                                "Symbol": deals.get("Symbol", deals.get("symbol", "")),
+                                "Company": deals.get("Company", ""),
+                                "News": deals.astype(str).agg(" | ".join, axis=1),
+                                "Short Description": deals.astype(str).agg(" | ".join, axis=1),
+                                "Source": f"NSE {kind} Deal", "Source Link": ""
+                            })
+                            parts.append(deal_news)
+                            st.session_state[f"{kind.lower()}_deals"] = deals
+                    except Exception as e: errors.append(f"NSE {kind} deals: {e}")
+                merged = pd.concat([x for x in parts if x is not None and not x.empty], ignore_index=True) if any(x is not None and not x.empty for x in parts) else pd.DataFrame()
+            st.session_state["news_data"] = enrich(merged, start_date, end_date)
+            st.session_state["fetch_errors"] = errors
+    data = st.session_state["news_data"]
+    if st.session_state.get("fetch_errors"):
+        for err in st.session_state["fetch_errors"]: st.warning(err)
+    if not data.empty:
+        pos = data[(data["Sentiment"] == "Positive") & (data["Sentiment"].isin(sentiment_filter))]
+        st.dataframe(pos[["Date & Time","Symbol","Company","Category","Impact","Short Description","Tamil Summary","Source","Source Link"]],
+                     use_container_width=True, hide_index=True,
+                     column_config={"Source Link": st.column_config.LinkColumn("Original source")})
+    else:
+        st.info("Fetch All News அழுத்தி தரவைப் பெறுங்கள்.")
+
+with tabs[1]:
+    st.subheader("Top Negative / Risk News")
+    data = st.session_state["news_data"]
+    if not data.empty:
+        neg = data[(data["Sentiment"] == "Negative") & (data["Sentiment"].isin(sentiment_filter))]
+        st.dataframe(neg[["Date & Time","Symbol","Company","Category","Impact","Short Description","Tamil Summary","Source","Source Link"]],
+                     use_container_width=True, hide_index=True,
+                     column_config={"Source Link": st.column_config.LinkColumn("Original source")})
+    else: st.info("முதலில் Top Positive tab-ல் Fetch All News அழுத்துங்கள்.")
+
+with tabs[2]:
+    st.subheader("All Captured News")
+    data = st.session_state["news_data"]
+    if not data.empty:
+        f1, f2 = st.columns(2)
+        categories = sorted(data["Category"].dropna().unique().tolist())
+        chosen_cats = f1.multiselect("Categories", categories, default=categories)
+        chosen_sent = f2.multiselect("Sentiment", ["Positive","Negative","Neutral"], default=["Positive","Negative","Neutral"])
+        view = data[data["Category"].isin(chosen_cats) & data["Sentiment"].isin(chosen_sent)]
+        st.dataframe(view[["Date & Time","Symbol","Company","Category","Sentiment","Impact","Short Description",
+                           "Potential Sector Impact","Tamil Summary","Source","Source Link"]],
+                     use_container_width=True, hide_index=True,
+                     column_config={"Source Link": st.column_config.LinkColumn("Original source")})
+        st.download_button("Download all news CSV", view.to_csv(index=False).encode("utf-8-sig"),
+                           "nse_v31_all_news.csv", "text/csv")
+    else: st.info("No fetched news available yet.")
+
+with tabs[3]:
+    st.subheader("Bulk & Block Deals")
+    for kind in ["bulk", "block"]:
+        deal_df = st.session_state.get(f"{kind}_deals", pd.DataFrame())
+        st.markdown(f"**{kind.title()} Deals**")
+        if isinstance(deal_df, pd.DataFrame) and not deal_df.empty:
+            st.dataframe(deal_df, use_container_width=True, hide_index=True)
         else:
-            st.info("No announcements were returned for the selected date range.")
-    st.markdown("[Open official NSE corporate announcements](https://www.nseindia.com/companies-listing/corporate-filings-announcements)")
+            st.caption("No data fetched yet / source unavailable.")
 
-with tab_one:
-    st.subheader("Single Stock — Additional News Search")
-    try:
-        symbols_df = load_symbols()
-        options = symbols_df["SYMBOL"].tolist()
-        selected = st.selectbox("Select stock", options)
-        company = symbols_df.loc[symbols_df["SYMBOL"] == selected, "NAME OF COMPANY"].iloc[0]
-        if st.button("Search selected stock news"):
-            with st.spinner("Searching free RSS headlines…"):
-                records = google_news_for_symbol(selected, company, start_date)
-                one = enrich_news(pd.DataFrame(records), start_date, today)
-                st.session_state["one_news"] = one
-            if one.empty:
-                st.info("No matching RSS headlines found.")
-        if "one_news" in st.session_state and not st.session_state["one_news"].empty:
-            one = st.session_state["one_news"].copy()
-            reactions = [price_reaction(selected, d.date()) if pd.notna(d) else (None, None)
-                         for d in one["Announcement Date"]]
-            one["Price Reaction %"] = [x[0] for x in reactions]
-            one["Volume vs Previous Day"] = [x[1] for x in reactions]
-            st.dataframe(one, use_container_width=True, hide_index=True,
-                         column_config={"Source URL": st.column_config.LinkColumn("News link")})
-            st.download_button("Download selected stock news", one.to_csv(index=False).encode("utf-8-sig"),
-                               f"{selected}_news.csv", "text/csv")
-    except Exception as e:
-        st.error(f"Stock list unavailable: {e}")
+with tabs[4]:
+    st.subheader("Bonus, Dividend, Split, Rights & Buyback")
+    data = st.session_state["news_data"]
+    if not data.empty:
+        ca = data[data["Category"].isin(["Bonus / Dividend / Split","Buyback / Rights / Fund Raise"])]
+        st.dataframe(ca[["Date & Time","Symbol","Company","Category","Short Description","Sentiment","Impact","Source Link"]],
+                     use_container_width=True, hide_index=True,
+                     column_config={"Source Link": st.column_config.LinkColumn("Original source")})
+    else: st.info("Corporate action data will appear after fetching news.")
 
-with tab_info:
-    st.subheader("Source and reliability notes")
+with tabs[5]:
+    st.subheader("Coverage, priorities & limitations")
     st.markdown("""
-- **Primary source:** NSE corporate announcements endpoint / official corporate filings page.
-- **Supplementary source:** Google News RSS, queried only for a selected stock to reduce rate limiting.
-- **All-stock coverage:** All NSE EQ symbols are loaded from NSE's equity master. The announcements feed determines which symbols have news; no news does not mean no company activity.
-- **Freshness:** Based on the announcement timestamp supplied by the source. First-seen timestamp and historical deduplication are not yet implemented.
-- **Sentiment:** Keyword-based baseline, not a trained AI model. It can misclassify context, negation, or mixed announcements.
-- **Price reaction:** Daily close-to-close approximation from Yahoo Finance, not intraday causal attribution. It is shown only in the single-stock tab.
-- **Tamil summary:** Template-generated explanation, not an LLM translation of the full filing.
-- **Verification:** Always read the original filing and check the exchange timestamp.
+**Included source families**
+- NSE equity corporate announcements: primary exchange disclosures for listed companies.
+- NSE corporate actions: bonus, dividend, split, rights and buyback-related records where published.
+- NSE bulk / block deal reports: disclosed client-side deal information.
+- Google News RSS: supplementary market-wide macro / policy headlines.
+
+**AI priority design**
+- High: potentially material orders, corporate actions, major transactions, regulatory/legal risks and high-value events.
+- Medium: business updates, results, expansion, management and other relevant company disclosures.
+- Low: general or less clearly market-moving items.
+
+**Important**
+- Positive/negative sentiment is keyword-based triage, not a guaranteed understanding of the full filing.
+- A bonus or dividend announcement is not automatically bullish; record date, ratio, payout, valuation and price adjustment matter.
+- Bulk/block deal does not automatically mean a bullish institutional position; client identity and buy/sell side must be interpreted.
+- “Potential sector impact” is a keyword hint, not proof of impact.
+- Free public endpoints can change, delay, block automated access or omit sources. No system can promise zero missed news.
+- Verify every important item using the original NSE/BSE/company filing. This build does not yet ingest every BSE filing, every company website, paid newswire, or all global feeds.
     """)
-    st.markdown("[NSE corporate filings](https://www.nseindia.com/companies-listing/corporate-filings-announcements)")
-    st.markdown("[BSE corporate announcements](https://www.bseindia.com/corporates/ann.html)")
-    st.markdown("[Yahoo Finance](https://finance.yahoo.com/)")
+    st.markdown("[NSE Corporate Filings](https://www.nseindia.com/companies-listing/corporate-filings-announcements)")
+    st.markdown("[NSE Bulk / Block Deal reports](https://www.nseindia.com/market-data/bulk-deals)")
+    st.markdown("[BSE Corporate Announcements](https://www.bseindia.com/corporates/ann.html)")
 
 st.divider()
-st.caption("Research aid only — not investment advice. News sentiment and price reaction are not trade instructions.")
+st.caption("News research tool only. Verify original disclosures; sentiment is not a trade signal.")

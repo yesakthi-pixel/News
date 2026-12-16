@@ -29,9 +29,9 @@ NSE_HOME = "https://www.nseindia.com"
 NSE_MASTER = "https://archives.nseindia.com/content/equities/EQUITY_L.csv"
 NSE_API = "https://www.nseindia.com/api"
 
-st.set_page_config(page_title="NSE V3.3 Market News Intelligence", page_icon="📰", layout="wide")
-st.title("📰 NSE V3.3 — Market News Intelligence")
-st.caption("All NSE EQ | News monitoring | Bulk & block deals | Corporate actions | Impact tracking")
+st.set_page_config(page_title="NSE V3.4 Smart News Intelligence", page_icon="📰", layout="wide")
+st.title("📰 NSE V3.4 — Smart News Intelligence")
+st.caption("All NSE EQ | Smart news scoring | Order value extraction | Fresh/old detection | Deals & corporate actions")
 
 st.warning(
     "Free-data coverage cannot guarantee that every news item is captured or delivered instantly. "
@@ -99,8 +99,14 @@ def init_db():
         CREATE TABLE IF NOT EXISTS news_history (
             news_id TEXT PRIMARY KEY, published_at TEXT, first_seen TEXT, symbol TEXT,
             company TEXT, headline TEXT, description TEXT, category TEXT, sentiment TEXT,
-            impact TEXT, priority TEXT, source TEXT, source_url TEXT, sector_impact TEXT
+            impact TEXT, priority TEXT, source TEXT, source_url TEXT, sector_impact TEXT,
+            order_value TEXT, impact_score INTEGER, freshness TEXT
         )""")
+        # Safe migration for databases created by V3.3
+        existing = {row[1] for row in con.execute("PRAGMA table_info(news_history)").fetchall()}
+        for col, typ in [("order_value", "TEXT"), ("impact_score", "INTEGER"), ("freshness", "TEXT")]:
+            if col not in existing:
+                con.execute(f"ALTER TABLE news_history ADD COLUMN {col} {typ}")
         con.execute("CREATE INDEX IF NOT EXISTS idx_news_published ON news_history(published_at)")
         con.execute("CREATE INDEX IF NOT EXISTS idx_news_symbol ON news_history(symbol)")
 
@@ -239,6 +245,92 @@ def sentiment_impact(text):
     impact = "High" if any(w in t for w in HIGH_TERMS) else "Medium" if p+n else "Low"
     return sent, impact
 
+ORDER_VALUE_PATTERNS = [
+    re.compile(r"(?:₹|rs\.?|inr)\s*([\d,]+(?:\.\d+)?)\s*(crores?|cr\b|lakhs?|lacs?|lakh|million|mn|billions?|bn)\b", re.I),
+    re.compile(r"\b([\d,]+(?:\.\d+)?)\s*(crores?|cr\b|lakhs?|lacs?|million|mn|billions?|bn)\b", re.I),
+]
+
+def extract_order_value(text):
+    """Return an approximate INR crore value when an explicit amount is stated."""
+    value = str(text or "")
+    for pattern in ORDER_VALUE_PATTERNS:
+        match = pattern.search(value)
+        if not match:
+            continue
+        try:
+            amount = float(match.group(1).replace(",", ""))
+            unit = match.group(2).lower()
+            if unit.startswith(("lakh", "lac")):
+                crore = amount / 100
+            elif unit in ("million", "mn"):
+                crore = amount / 10
+            elif unit in ("billion", "bn"):
+                crore = amount * 100
+            else:
+                crore = amount
+            return round(crore, 2)
+        except (TypeError, ValueError):
+            continue
+    return None
+
+def freshness_label(published_at, now=None):
+    now = now or datetime.now(IST)
+    if pd.isna(published_at):
+        return "Unknown timestamp"
+    try:
+        ts = pd.Timestamp(published_at)
+        if ts.tzinfo is None:
+            ts = ts.tz_localize(IST)
+        else:
+            ts = ts.tz_convert(IST)
+        age_hours = (pd.Timestamp(now) - ts).total_seconds() / 3600
+        if age_hours < -1/6:
+            return "Future timestamp"
+        if age_hours <= 6:
+            return "Fresh (<6h)"
+        if age_hours <= 24:
+            return "Recent (6–24h)"
+        return "Old (>24h)"
+    except Exception:
+        return "Unknown timestamp"
+
+def impact_score(row):
+    """Transparent rule-based materiality score; not an AI prediction or price forecast."""
+    category = str(row.get("Category", ""))
+    text = f"{row.get('News', '')} {row.get('Short Description', '')}".lower()
+    base = {
+        "Order / Contract Wins": 28,
+        "Bulk / Block Deals": 30,
+        "Regulatory / Legal / Tax": 32,
+        "Bonus / Dividend / Split": 22,
+        "Buyback / Rights / Fund Raise": 25,
+        "Results / Financial Performance": 25,
+        "Merger / Acquisition": 28,
+        "Credit Rating": 26,
+        "Promoter / Insider / Stake": 24,
+        "Expansion / CAPEX / Production": 22,
+        "Customer / MNC / Partnership": 20,
+        "Government / Policy / Trade": 20,
+        "Commodity / Macro / Global": 18,
+        "Management / Governance": 18,
+    }.get(category, 10)
+    score = base
+    score += 18 if str(row.get("Source", "")).startswith("NSE") else 0
+    score += 12 if any(term in text for term in HIGH_TERMS) else 0
+    score += 12 if extract_order_value(text) is not None else 0
+    score += 8 if any(term in text for term in ["multi-year", "multi year", "record", "largest", "first time"]) else 0
+    score += 5 if str(row.get("Sentiment", "")) != "Neutral" else 0
+    return max(0, min(100, int(score)))
+
+def materiality_label(score):
+    if score >= 75:
+        return "Critical"
+    if score >= 55:
+        return "High"
+    if score >= 30:
+        return "Medium"
+    return "Low"
+
 def enrich(df):
     if df.empty:
         return pd.DataFrame()
@@ -263,14 +355,24 @@ def enrich(df):
     d["Impact"] = pairs.apply(lambda x: x[1])
     d["Priority"] = d.apply(lambda r: "P1" if r["Impact"] == "High" else "P2" if r["Impact"] == "Medium" else "P3", axis=1)
     d["Short Description"] = d.apply(
-        lambda r: re.sub(r"\\s+", " ", str(r["Short Description"] or r["News"]))[:280], axis=1)
+        lambda r: re.sub(r"\s+", " ", str(r["Short Description"] or r["News"]))[:280], axis=1)
     d["Potential Sector Impact"] = d["News"].apply(
         lambda t: ", ".join([s for s, ws in SECTOR_MAP.items() if any(w in str(t).lower() for w in ws)]) or "Company-specific / verify")
-    d["Tamil Summary"] = d.apply(
-        lambda r: f"{r['Category']} தொடர்பான செய்தி. உணர்வு: "
-        f"{'நேர்மறை' if r['Sentiment']=='Positive' else 'எதிர்மறை' if r['Sentiment']=='Negative' else 'நடுநிலை'}. "
-        f"Impact: {r['Impact']}. அசல் அறிவிப்பை சரிபார்க்கவும்.", axis=1)
     d["Source Link"] = d["Source Link"].fillna("").astype(str)
+    d["Order Value (₹ Cr)"] = d.apply(
+        lambda r: extract_order_value(f"{r['News']} {r['Short Description']}"), axis=1)
+    d["Freshness"] = d["Date & Time"].apply(freshness_label)
+    d["Impact Score"] = d.apply(impact_score, axis=1)
+    d["Materiality"] = d["Impact Score"].apply(materiality_label)
+    d["Tamil Summary"] = d.apply(
+        lambda r: (
+            f"{r['Category']} செய்தி. "
+            f"{'நேர்மறை' if r['Sentiment']=='Positive' else 'எதிர்மறை' if r['Sentiment']=='Negative' else 'நடுநிலை'} "
+            f"சாய்வு; முக்கியத்துவ மதிப்பெண் {r.get('Impact Score', 0)}/100 ({r.get('Materiality', 'Low')}). "
+            + (f"குறிப்பிடப்பட்ட மதிப்பு சுமார் ₹{r.get('Order Value (₹ Cr)')} கோடி. " if pd.notna(r.get('Order Value (₹ Cr)')) else "")
+            + f"செய்தி நிலை: {r.get('Freshness', 'Unknown')}. "
+            "இது keyword அடிப்படையிலான ஆரம்ப வகைப்படுத்தல் மட்டுமே; அசல் NSE/BSE அறிவிப்பைச் சரிபார்க்கவும்."
+        ), axis=1)
     d["News ID"] = d.apply(lambda r: hashlib.sha256(
         "|".join([str(r["Symbol"]), str(r["Date & Time"]), str(r["News"]), str(r["Source"])]).encode("utf-8")
     ).hexdigest(), axis=1)
@@ -286,12 +388,14 @@ def save_history(df):
         for _, r in df.iterrows():
             cur = con.execute("""
                 INSERT OR IGNORE INTO news_history
-                (news_id,published_at,first_seen,symbol,company,headline,description,category,sentiment,impact,priority,source,source_url,sector_impact)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                (news_id,published_at,first_seen,symbol,company,headline,description,category,sentiment,impact,priority,source,source_url,sector_impact,order_value,impact_score,freshness)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """, (r["News ID"], str(r["Date & Time"]), now, str(r["Symbol"]), str(r["Company"]),
                   str(r["News"]), str(r["Short Description"]), str(r["Category"]), str(r["Sentiment"]),
                   str(r["Impact"]), str(r["Priority"]), str(r["Source"]), str(r["Source Link"]),
-                  str(r["Potential Sector Impact"])))
+                  str(r["Potential Sector Impact"]),
+                  None if pd.isna(r.get("Order Value (₹ Cr)")) else str(r.get("Order Value (₹ Cr)")),
+                  int(r.get("Impact Score", 0)), str(r.get("Freshness", ""))))
             inserted += cur.rowcount
     return inserted
 
@@ -301,235 +405,4 @@ def load_history(days=30):
         return pd.read_sql_query("SELECT * FROM news_history WHERE first_seen >= ? ORDER BY published_at DESC", con, params=(cutoff,))
 
 def market_reaction(symbol, published_at):
-    if yf is None or not symbol or symbol == "MARKET": return None, None, "Not applicable"
-    try:
-        d = pd.Timestamp(published_at)
-        start = (d.date() - timedelta(days=5)).isoformat()
-        end = (d.date() + timedelta(days=7)).isoformat()
-        hist = yf.Ticker(str(symbol)+".NS").history(start=start, end=end, interval="1d", auto_adjust=False)
-        if hist.empty: return None, None, "Price data unavailable"
-        hist.index = pd.to_datetime(hist.index).date
-        event_day = d.date()
-        before = hist[hist.index < event_day]
-        after = hist[hist.index >= event_day]
-        if before.empty or after.empty: return None, None, "Insufficient trading sessions"
-        p0 = float(before.iloc[-1]["Close"])
-        p1 = float(after.iloc[0]["Close"])
-        pct = ((p1/p0)-1)*100 if p0 else None
-        vol0 = float(before.iloc[-1]["Volume"])
-        vol1 = float(after.iloc[0]["Volume"])
-        vr = vol1/vol0 if vol0 else None
-        return round(pct, 2), round(vr, 2) if vr is not None else None, "Daily close reaction; not causal proof"
-    except Exception as e:
-        return None, None, f"Unavailable: {e}"
-
-init_db()
-
-with st.sidebar:
-    st.header("Monitoring Controls")
-    auto = st.toggle("Auto refresh every 5 minutes", value=False)
-    if auto:
-        if AUTO_REFRESH_AVAILABLE:
-            st_autorefresh(interval=300000, key="news_autorefresh")
-        else:
-            st.warning("Auto-refresh library unavailable. Add streamlit-autorefresh to requirements.txt.")
-    lookback = st.selectbox("News lookback", ["Today", "Last 2 days", "Last 3 days", "Last 7 days"], index=1)
-    days = {"Today":0, "Last 2 days":1, "Last 3 days":2, "Last 7 days":6}[lookback]
-    include_macro = st.checkbox("Include market-wide macro news", True)
-    include_actions = st.checkbox("Include corporate actions", True)
-    include_deals = st.checkbox("Include bulk & block deals", True)
-    st.caption("Auto-refresh reruns the app. It does not guarantee that the source publishes new data.")
-
-today = datetime.now(IST).date()
-start_date = today - timedelta(days=days)
-tabs = st.tabs(["🚨 Breaking / P1", "🟢 Positive", "🔴 Negative", "📰 All News", "💹 Deals", "📈 Price Impact", "🗃️ History"])
-
-if "latest_news" not in st.session_state:
-    st.session_state["latest_news"] = pd.DataFrame()
-if "fetch_status" not in st.session_state:
-    st.session_state["fetch_status"] = ""
-
-def run_fetch():
-    pieces, errors = [], []
-    try: pieces.append(fetch_announcements(start_date, today))
-    except Exception as e: errors.append(f"NSE announcements: {e}")
-    if include_actions:
-        try: pieces.append(fetch_corporate_actions(start_date, today))
-        except Exception as e: errors.append(f"NSE corporate actions: {e}")
-    if include_macro:
-        try: pieces.append(fetch_market_rss(start_date))
-        except Exception as e: errors.append(f"Market RSS: {e}")
-    if include_deals:
-        for kind in ["Bulk", "Block"]:
-            try:
-                deals = fetch_deals(start_date, today, kind)
-                st.session_state[f"{kind.lower()}_raw"] = deals
-                if not deals.empty:
-                    symbol_col = next((c for c in deals.columns if str(c).lower() == "symbol"), None)
-                    company_col = next((c for c in deals.columns if "company" in str(c).lower()), None)
-                    rows = []
-                    for _, x in deals.iterrows():
-                        rows.append({"Date & Time": parse_dt(x.iloc[0]), "Symbol": x.get(symbol_col, "") if symbol_col else "",
-                            "Company": x.get(company_col, "") if company_col else "",
-                            "News": f"{kind} Deal: " + " | ".join(f"{k}: {v}" for k,v in x.items()),
-                            "Short Description": " | ".join(f"{k}: {v}" for k,v in x.items()),
-                            "Source": f"NSE {kind} Deal", "Source Link": ""})
-                    pieces.append(pd.DataFrame(rows))
-            except Exception as e: errors.append(f"NSE {kind} deals: {e}")
-    nonempty = [x for x in pieces if isinstance(x, pd.DataFrame) and not x.empty]
-    combined = pd.concat(nonempty, ignore_index=True) if nonempty else pd.DataFrame()
-    fresh = enrich(combined)
-    added = save_history(fresh)
-    st.session_state["latest_news"] = fresh
-    st.session_state["fetch_status"] = f"Fetch complete. Received {len(fresh)} rows; {added} new unique items saved."
-    st.session_state["fetch_errors"] = errors
-
-with st.container(border=True):
-    left, right = st.columns([2,1])
-    left.write(f"**Monitoring window:** {start_date} to {today} (IST)")
-    if right.button("🔄 Fetch / Refresh News", type="primary", use_container_width=True):
-        with st.spinner("Fetching available public news sources…"):
-            run_fetch()
-    if st.session_state["fetch_status"]:
-        st.success(st.session_state["fetch_status"])
-    for e in st.session_state.get("fetch_errors", []):
-        st.warning(e)
-
-latest = st.session_state["latest_news"]
-history = load_history(30)
-
-def show_news(df, key):
-    if df.empty:
-        st.info("No matching items in the currently fetched data.")
-        return
-    st.caption(f"{len(df)} news item(s) | Cards show publication time and first-seen time separately.")
-    for n, (_, row) in enumerate(df.sort_values(["Priority", "Date & Time"], ascending=[True, False]).iterrows()):
-        symbol = str(row.get("Symbol", "") or "MARKET")
-        title = str(row.get("News", "") or "News update")
-        published = row.get("Date & Time")
-        first_seen = row.get("First Seen (IST)")
-        pub_text = published.strftime("%d-%m-%Y %I:%M:%S %p IST") if pd.notna(published) else "Timestamp unavailable"
-        seen_text = first_seen.strftime("%d-%m-%Y %I:%M:%S %p IST") if pd.notna(first_seen) else "Not recorded"
-        priority = str(row.get("Priority", "P3"))
-        sentiment = str(row.get("Sentiment", "Neutral"))
-        timestamp_check = str(row.get("Timestamp Check", ""))
-        with st.container(border=True):
-            c1, c2, c3 = st.columns([2, 1, 1])
-            c1.markdown(f"**{symbol}** · {row.get('Company', '')}")
-            c2.markdown(f"**{priority}** · {row.get('Impact', 'Low')}")
-            c3.markdown(f"**{sentiment}**")
-            st.markdown(f"**{title}**")
-            desc = str(row.get("Short Description", "") or title)
-            st.write(desc)
-            st.caption(f"Published: {pub_text}  |  First detected: {seen_text}")
-            st.caption(f"Category: {row.get('Category', '')}  |  Potential sector: {row.get('Potential Sector Impact', '')}")
-            st.write(str(row.get("Tamil Summary", "")))
-            if timestamp_check != "OK":
-                st.warning(timestamp_check)
-            link = str(row.get("Source Link", "") or "")
-            source = str(row.get("Source", "Source unavailable"))
-            if link.startswith("http"):
-                st.markdown(f"Source: [{source}]({link})")
-            else:
-                st.caption(f"Source: {source} | Direct source link not supplied by feed")
-    st.download_button("Download CSV", df.to_csv(index=False).encode("utf-8-sig"),
-        f"{key}.csv", "text/csv", key=f"dl_{key}")
-
-with tabs[0]:
-    st.subheader("Breaking News & P1 Priority")
-    if not latest.empty:
-        p1 = latest[(latest["Priority"] == "P1") & (latest["Timestamp Check"] == "OK")]
-        now = datetime.now(IST)
-        # Newly observed items are flagged using the current fetch batch time window.
-        if not p1.empty:
-            st.error(f"{len(p1)} high-priority item(s). Read the source filing before reacting.")
-        show_news(p1, "nse_p1_breaking_news")
-    else: st.info("Fetch / Refresh News அழுத்துங்கள். P1 means keyword-screened high priority, not confirmed price impact.")
-
-with tabs[1]:
-    st.subheader("Top Positive News")
-    show_news(latest[(latest["Sentiment"] == "Positive") & (latest["Timestamp Check"] == "OK")] if not latest.empty else pd.DataFrame(), "nse_positive_news")
-
-with tabs[2]:
-    st.subheader("Top Negative / Risk News")
-    show_news(latest[(latest["Sentiment"] == "Negative") & (latest["Timestamp Check"] == "OK")] if not latest.empty else pd.DataFrame(), "nse_negative_news")
-
-with tabs[3]:
-    st.subheader("All Captured News")
-    if not latest.empty:
-        c1,c2,c3,c4 = st.columns(4)
-        c1.metric("News items", len(latest))
-        c2.metric("Positive", int((latest["Sentiment"]=="Positive").sum()))
-        c3.metric("Negative", int((latest["Sentiment"]=="Negative").sum()))
-        c4.metric("P1 high priority", int((latest["Priority"]=="P1").sum()))
-        cats = sorted(latest["Category"].dropna().unique().tolist())
-        selected = st.multiselect("Filter categories", cats, default=cats)
-        show_news(latest[latest["Category"].isin(selected)], "nse_all_news")
-        flagged = latest[latest["Timestamp Check"] != "OK"]
-        if not flagged.empty:
-            with st.expander(f"Timestamp checks required ({len(flagged)})"):
-                st.dataframe(flagged[["Date & Time","First Seen (IST)","Symbol","News","Timestamp Check","Source"]],
-                             use_container_width=True, hide_index=True)
-    else: st.info("No fetched news.")
-
-with tabs[4]:
-    st.subheader("Bulk & Block Deal Reports")
-    for kind in ["bulk","block"]:
-        st.markdown(f"**{kind.title()} Deals**")
-        raw = st.session_state.get(f"{kind}_raw", pd.DataFrame())
-        if isinstance(raw,pd.DataFrame) and not raw.empty:
-            st.dataframe(raw, use_container_width=True, hide_index=True)
-        else:
-            st.caption("No deal records returned in the latest fetch, or the free endpoint was unavailable.")
-
-with tabs[5]:
-    st.subheader("News vs Stock Price / Volume Reaction")
-    if latest.empty:
-        st.info("Fetch news first.")
-    else:
-        eligible = latest[latest["Symbol"].astype(str).str.len().gt(0) & (latest["Symbol"] != "MARKET")]
-        if eligible.empty:
-            st.info("No stock-specific news available for price reaction.")
-        else:
-            idx = st.selectbox("Choose news item", eligible.index,
-                format_func=lambda i: f"{eligible.loc[i,'Symbol']} | {str(eligible.loc[i,'News'])[:100]}")
-            item = eligible.loc[idx]
-            if st.button("Calculate daily price & volume reaction"):
-                pct, vr, note = market_reaction(item["Symbol"], item["Date & Time"])
-                a,b,c = st.columns(3)
-                a.metric("First available daily price reaction", f"{pct:+.2f}%" if pct is not None else "N/A")
-                b.metric("Volume vs previous session", f"{vr:.2f}x" if vr is not None else "N/A")
-                c.metric("Interpretation", "See note")
-                st.caption(note)
-                st.caption("This is an approximate daily session comparison, not proof that the news caused the move.")
-
-with tabs[6]:
-    st.subheader("30-Day Captured News History")
-    st.caption("Duplicate detection uses a unique fingerprint of symbol, publication timestamp, headline and source.")
-    if not history.empty:
-        st.metric("Stored unique news items", len(history))
-        stock_options = ["All stocks"] + sorted([x for x in history["symbol"].dropna().astype(str).unique() if x and x != "MARKET"])
-        stock_filter = st.selectbox("Stock-wise history", stock_options)
-        if stock_filter != "All stocks":
-            history = history[history["symbol"] == stock_filter]
-        st.dataframe(history, use_container_width=True, hide_index=True)
-        st.download_button("Download 30-day history CSV", history.to_csv(index=False).encode("utf-8-sig"),
-                           "nse_news_history.csv", "text/csv")
-    else:
-        st.info("History will populate after the first successful fetch. Streamlit Cloud local storage may reset after app rebuild/redeploy; use an external database for durable long-term history.")
-
-with st.expander("Coverage & limitations"):
-    st.markdown("""
-- Auto refresh reruns the app every five minutes only while the app/session is active.
-- Duplicate detection and 30-day history use a local SQLite database.
-- Streamlit Cloud local filesystem is not guaranteed to persist across rebuilds or redeploys.
-- Free NSE endpoints and RSS feeds may be delayed, incomplete, blocked, or change schema.
-- News sentiment, priority and sector mapping are keyword-based triage, not a trained AI model.
-- Price reaction uses daily Yahoo Finance candles and is not causal attribution or intraday execution data.
-- A P1 tag means potentially material text was detected; it does not mean the stock will rise or fall. Future-dated or missing timestamps are excluded from positive/negative/P1 ranking and remain visible in All News for audit.\n- Publication time and first-detected time are displayed separately in news cards.
-- No free tool can promise zero missed news. For stronger coverage, add BSE/company filings and licensed news feeds.
-    """)
-    st.markdown("[NSE Corporate Filings](https://www.nseindia.com/companies-listing/corporate-filings-announcements) · [BSE Announcements](https://www.bseindia.com/corporates/ann.html)")
-
-st.divider()
-st.caption("Research tool only. Validate every announcement, corporate action, date and price reaction before making a trading decision.")
+    if yf is None or not symbol or symbol == "MARKET": return None, None, "Not applicabl

@@ -1,4 +1,4 @@
-# NSE V3.2 Market News Intelligence
+# NSE V3.3 Market News Intelligence
 
 ## Run
 ```bash
@@ -6,19 +6,17 @@ pip install -r requirements.txt
 streamlit run app.py
 ```
 
-## New features
-- Optional 5-minute auto-refresh while the app session is active
-- SQLite duplicate detection using a stable news fingerprint
-- Local 30-day captured-news history and CSV export
-- P1 high-priority / breaking-news screening
-- Positive and negative news tabs
-- Bulk and block deal data panels (if NSE public endpoint responds)
-- Selected stock daily price and volume reaction lookup via Yahoo Finance
+## V3.3 updates
+- News cards with headline, short description, category, sentiment, impact, Tamil summary and source link
+- Publication timestamp separated from first-detected timestamp
+- Naive exchange timestamps are interpreted as IST; timezone-aware timestamps are converted to IST
+- Future/missing timestamp flags; such items are excluded from Positive / Negative / P1 ranking pending verification
+- Duplicate headline fingerprinting within a fetch
+- Stock-wise history filter
+- Retains optional 5-minute refresh, SQLite history, deals and daily price reaction
 
-## Important limitations
-- Auto-refresh does not guarantee source updates or alert delivery when the app is closed.
-- SQLite history is local to the Streamlit runtime. Streamlit Cloud may reset local files on rebuild/redeploy; durable history needs an external database.
-- Free public endpoints/RSS are not complete or guaranteed real-time. No system can promise zero missed news.
-- Sentiment, priority and sector mapping are keyword-based triage, not trained AI or verified causal analysis.
-- Price reaction uses daily bars and cannot prove news caused the move.
-- Verify all material items against original NSE/BSE/company filings.
+## Limitations
+- Free public sources cannot guarantee complete or real-time news coverage.
+- SQLite on Streamlit Cloud may be reset on redeploy/rebuild; durable history needs external database.
+- Sentiment and priority are keyword-based triage, not verified AI judgments.
+- Price reaction is approximate daily movement and does not prove news causation.

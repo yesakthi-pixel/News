@@ -29,8 +29,8 @@ NSE_HOME = "https://www.nseindia.com"
 NSE_MASTER = "https://archives.nseindia.com/content/equities/EQUITY_L.csv"
 NSE_API = "https://www.nseindia.com/api"
 
-st.set_page_config(page_title="NSE V3.2 Market News Intelligence", page_icon="📰", layout="wide")
-st.title("📰 NSE V3.2 — Market News Intelligence")
+st.set_page_config(page_title="NSE V3.3 Market News Intelligence", page_icon="📰", layout="wide")
+st.title("📰 NSE V3.3 — Market News Intelligence")
 st.caption("All NSE EQ | News monitoring | Bulk & block deals | Corporate actions | Impact tracking")
 
 st.warning(
@@ -129,14 +129,25 @@ def load_symbols():
     return df[["SYMBOL"]].drop_duplicates("SYMBOL")
 
 def parse_dt(value):
-    if value is None or pd.isna(value): return pd.NaT
+    """Parse exchange timestamps: naive timestamps are assumed to be IST; aware timestamps are converted to IST."""
+    if value is None or pd.isna(value):
+        return pd.NaT
     try:
-        # Normalize mixed timezone/date formats through UTC, then convert to IST.
-        dt = pd.to_datetime(value, dayfirst=True, errors="coerce", utc=True)
-        if pd.isna(dt): return pd.NaT
-        return dt.tz_convert(IST)
+        dt = pd.to_datetime(value, dayfirst=True, errors="coerce")
+        if pd.isna(dt):
+            return pd.NaT
+        ts = pd.Timestamp(dt)
+        if ts.tzinfo is None:
+            return ts.tz_localize(IST)
+        return ts.tz_convert(IST)
     except Exception:
         return pd.NaT
+
+def normalize_ist_series(series):
+    parsed = []
+    for value in series:
+        parsed.append(parse_dt(value))
+    return pd.Series(parsed, index=series.index, dtype=f"datetime64[ns, {IST}]")
 
 def fetch_json(path, params):
     s = nse_session()
@@ -229,20 +240,30 @@ def sentiment_impact(text):
     return sent, impact
 
 def enrich(df):
-    if df.empty: return pd.DataFrame()
+    if df.empty:
+        return pd.DataFrame()
     d = df.copy()
     for c in ["Date & Time","Symbol","Company","News","Short Description","Source","Source Link"]:
-        if c not in d: d[c] = ""
-    d["Date & Time"] = pd.to_datetime(d["Date & Time"], errors="coerce", utc=True).dt.tz_convert(IST)
+        if c not in d:
+            d[c] = ""
+    d["Date & Time"] = normalize_ist_series(d["Date & Time"])
     d["News"] = d["News"].fillna("").astype(str).str.strip()
+    d["Symbol"] = d["Symbol"].fillna("").astype(str).str.strip().str.upper()
     d = d[d["News"].ne("")]
+    now = datetime.now(IST)
+    # Keep future-dated records visible for audit, but flag them and exclude them from positive/negative rankings.
+    d["Timestamp Check"] = d["Date & Time"].apply(
+        lambda x: "Future timestamp – verify source" if pd.notna(x) and x > now + timedelta(minutes=10)
+        else "OK" if pd.notna(x) else "Missing timestamp"
+    )
+    d["First Seen (IST)"] = now
     d["Category"] = d["News"].apply(classify)
     pairs = d["News"].apply(sentiment_impact)
     d["Sentiment"] = pairs.apply(lambda x: x[0])
     d["Impact"] = pairs.apply(lambda x: x[1])
     d["Priority"] = d.apply(lambda r: "P1" if r["Impact"] == "High" else "P2" if r["Impact"] == "Medium" else "P3", axis=1)
     d["Short Description"] = d.apply(
-        lambda r: re.sub(r"\s+", " ", str(r["Short Description"] or r["News"]))[:280], axis=1)
+        lambda r: re.sub(r"\\s+", " ", str(r["Short Description"] or r["News"]))[:280], axis=1)
     d["Potential Sector Impact"] = d["News"].apply(
         lambda t: ", ".join([s for s, ws in SECTOR_MAP.items() if any(w in str(t).lower() for w in ws)]) or "Company-specific / verify")
     d["Tamil Summary"] = d.apply(
@@ -253,7 +274,9 @@ def enrich(df):
     d["News ID"] = d.apply(lambda r: hashlib.sha256(
         "|".join([str(r["Symbol"]), str(r["Date & Time"]), str(r["News"]), str(r["Source"])]).encode("utf-8")
     ).hexdigest(), axis=1)
-    return d
+    # Prevent a duplicated headline from being shown twice in the same refresh.
+    d = d.drop_duplicates(subset=["News ID"])
+    return d.sort_values(["Priority", "Date & Time"], ascending=[True, False])
 
 def save_history(df):
     if df.empty: return 0
@@ -379,18 +402,43 @@ def show_news(df, key):
     if df.empty:
         st.info("No matching items in the currently fetched data.")
         return
-    cols = ["Date & Time","Symbol","Company","Priority","Category","Sentiment","Impact",
-            "Short Description","Potential Sector Impact","Tamil Summary","Source","Source Link"]
-    cols = [c for c in cols if c in df.columns]
-    st.dataframe(df[cols], use_container_width=True, hide_index=True,
-        column_config={"Source Link": st.column_config.LinkColumn("Original source")})
-    st.download_button("Download CSV", df[cols].to_csv(index=False).encode("utf-8-sig"),
+    st.caption(f"{len(df)} news item(s) | Cards show publication time and first-seen time separately.")
+    for n, (_, row) in enumerate(df.sort_values(["Priority", "Date & Time"], ascending=[True, False]).iterrows()):
+        symbol = str(row.get("Symbol", "") or "MARKET")
+        title = str(row.get("News", "") or "News update")
+        published = row.get("Date & Time")
+        first_seen = row.get("First Seen (IST)")
+        pub_text = published.strftime("%d-%m-%Y %I:%M:%S %p IST") if pd.notna(published) else "Timestamp unavailable"
+        seen_text = first_seen.strftime("%d-%m-%Y %I:%M:%S %p IST") if pd.notna(first_seen) else "Not recorded"
+        priority = str(row.get("Priority", "P3"))
+        sentiment = str(row.get("Sentiment", "Neutral"))
+        timestamp_check = str(row.get("Timestamp Check", ""))
+        with st.container(border=True):
+            c1, c2, c3 = st.columns([2, 1, 1])
+            c1.markdown(f"**{symbol}** · {row.get('Company', '')}")
+            c2.markdown(f"**{priority}** · {row.get('Impact', 'Low')}")
+            c3.markdown(f"**{sentiment}**")
+            st.markdown(f"**{title}**")
+            desc = str(row.get("Short Description", "") or title)
+            st.write(desc)
+            st.caption(f"Published: {pub_text}  |  First detected: {seen_text}")
+            st.caption(f"Category: {row.get('Category', '')}  |  Potential sector: {row.get('Potential Sector Impact', '')}")
+            st.write(str(row.get("Tamil Summary", "")))
+            if timestamp_check != "OK":
+                st.warning(timestamp_check)
+            link = str(row.get("Source Link", "") or "")
+            source = str(row.get("Source", "Source unavailable"))
+            if link.startswith("http"):
+                st.markdown(f"Source: [{source}]({link})")
+            else:
+                st.caption(f"Source: {source} | Direct source link not supplied by feed")
+    st.download_button("Download CSV", df.to_csv(index=False).encode("utf-8-sig"),
         f"{key}.csv", "text/csv", key=f"dl_{key}")
 
 with tabs[0]:
     st.subheader("Breaking News & P1 Priority")
     if not latest.empty:
-        p1 = latest[latest["Priority"] == "P1"]
+        p1 = latest[(latest["Priority"] == "P1") & (latest["Timestamp Check"] == "OK")]
         now = datetime.now(IST)
         # Newly observed items are flagged using the current fetch batch time window.
         if not p1.empty:
@@ -400,11 +448,11 @@ with tabs[0]:
 
 with tabs[1]:
     st.subheader("Top Positive News")
-    show_news(latest[latest["Sentiment"] == "Positive"] if not latest.empty else pd.DataFrame(), "nse_positive_news")
+    show_news(latest[(latest["Sentiment"] == "Positive") & (latest["Timestamp Check"] == "OK")] if not latest.empty else pd.DataFrame(), "nse_positive_news")
 
 with tabs[2]:
     st.subheader("Top Negative / Risk News")
-    show_news(latest[latest["Sentiment"] == "Negative"] if not latest.empty else pd.DataFrame(), "nse_negative_news")
+    show_news(latest[(latest["Sentiment"] == "Negative") & (latest["Timestamp Check"] == "OK")] if not latest.empty else pd.DataFrame(), "nse_negative_news")
 
 with tabs[3]:
     st.subheader("All Captured News")
@@ -417,6 +465,11 @@ with tabs[3]:
         cats = sorted(latest["Category"].dropna().unique().tolist())
         selected = st.multiselect("Filter categories", cats, default=cats)
         show_news(latest[latest["Category"].isin(selected)], "nse_all_news")
+        flagged = latest[latest["Timestamp Check"] != "OK"]
+        if not flagged.empty:
+            with st.expander(f"Timestamp checks required ({len(flagged)})"):
+                st.dataframe(flagged[["Date & Time","First Seen (IST)","Symbol","News","Timestamp Check","Source"]],
+                             use_container_width=True, hide_index=True)
     else: st.info("No fetched news.")
 
 with tabs[4]:
@@ -455,6 +508,10 @@ with tabs[6]:
     st.caption("Duplicate detection uses a unique fingerprint of symbol, publication timestamp, headline and source.")
     if not history.empty:
         st.metric("Stored unique news items", len(history))
+        stock_options = ["All stocks"] + sorted([x for x in history["symbol"].dropna().astype(str).unique() if x and x != "MARKET"])
+        stock_filter = st.selectbox("Stock-wise history", stock_options)
+        if stock_filter != "All stocks":
+            history = history[history["symbol"] == stock_filter]
         st.dataframe(history, use_container_width=True, hide_index=True)
         st.download_button("Download 30-day history CSV", history.to_csv(index=False).encode("utf-8-sig"),
                            "nse_news_history.csv", "text/csv")
@@ -469,7 +526,7 @@ with st.expander("Coverage & limitations"):
 - Free NSE endpoints and RSS feeds may be delayed, incomplete, blocked, or change schema.
 - News sentiment, priority and sector mapping are keyword-based triage, not a trained AI model.
 - Price reaction uses daily Yahoo Finance candles and is not causal attribution or intraday execution data.
-- A P1 tag means potentially material text was detected; it does not mean the stock will rise or fall.
+- A P1 tag means potentially material text was detected; it does not mean the stock will rise or fall. Future-dated or missing timestamps are excluded from positive/negative/P1 ranking and remain visible in All News for audit.\n- Publication time and first-detected time are displayed separately in news cards.
 - No free tool can promise zero missed news. For stronger coverage, add BSE/company filings and licensed news feeds.
     """)
     st.markdown("[NSE Corporate Filings](https://www.nseindia.com/companies-listing/corporate-filings-announcements) · [BSE Announcements](https://www.bseindia.com/corporates/ann.html)")

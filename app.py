@@ -253,7 +253,7 @@ def enrich(df, start_date, end_date):
     d = df.copy()
     for col in ["Date & Time", "Symbol", "Company", "News", "Short Description", "Source", "Source Link"]:
         if col not in d.columns: d[col] = ""
-    d["Date & Time"] = pd.to_datetime(d["Date & Time"], errors="coerce")
+    d["Date & Time"] = pd.to_datetime(d["Date & Time"], errors="coerce", utc=True).dt.tz_convert(IST)
     d["News"] = d["News"].fillna("").astype(str).str.strip()
     d = d[d["News"].ne("")]
     d = d.drop_duplicates(subset=["Symbol", "News", "Date & Time"])

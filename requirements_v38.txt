@@ -1,0 +1,8 @@
+streamlit
+pandas
+numpy
+requests
+feedparser
+yfinance
+streamlit-autorefresh
+pypdf
